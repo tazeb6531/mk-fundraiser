@@ -1,0 +1,744 @@
+"""Fundraiser Lottery Draw — Streamlit app.
+
+Upload Zoom screenshots -> names are read automatically -> choose lottery players
+-> seeded, verifiable draw of contribution amounts -> assign helpers -> Excel export.
+"""
+import base64
+import difflib
+import hashlib
+import html
+import io
+import json
+import os
+import random
+import re
+import time
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+
+try:  # read ANTHROPIC_API_KEY / APP_PASSWORD from a .env file next to app.py
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).parent / ".env")
+except ImportError:
+    pass
+
+# Paste (Ctrl+V) box for screenshots
+paste_zone = components.declare_component("paste_zone", path=str(Path(__file__).parent / "paste_zone"))
+
+st.set_page_config(page_title="Fundraiser Draw", page_icon="🎟️", layout="wide")
+
+STATE_FILE = Path(os.getenv("STATE_FILE", "data/state.json"))
+MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+
+DEFAULT = {
+    "event": "Year-end fundraiser",
+    "goal": 10000,
+    "tiers": [
+        {"Amount": 200, "Count": 2},
+        {"Amount": 300, "Count": 2},
+        {"Amount": 500, "Count": 2},
+        {"Amount": 800, "Count": 2},
+        {"Amount": 1000, "Count": 2},
+    ],
+    "people": [],      # {"Name", "In lottery"}
+    "lock": None,      # frozen setup once the draw starts
+    "results": [],     # {"Name", "Amount"} in draw order
+    "pledges": [],     # {"Helper", "Helping", "Amount"}
+    "paid": {},        # name -> bool
+    "ver": 0,          # bumps editor keys after programmatic changes
+    "n_lottery": 30,   # number of lottery players you set
+    "presets": {},     # saved ticket setups: name -> {goal, n_lottery, tiers}
+    "logo": "",        # data: URL of the uploaded logo
+    "own": {},         # lottery player -> changed amount (only when changed; else drawn is used)
+    "helper_cols": 2,  # helper columns shown in the results table
+}
+
+
+# ---------- persistence ----------
+# ---------- optional password (set APP_PASSWORD in secrets when the app is online) ----------
+def _app_password():
+    try:
+        return st.secrets["APP_PASSWORD"]
+    except Exception:
+        return os.getenv("APP_PASSWORD", "")
+
+
+def _login_code():
+    return hashlib.sha256(("fundraiser|" + _app_password()).encode()).hexdigest()[:16]
+
+
+if _app_password() and not st.session_state.get("authed"):
+    if st.query_params.get("k") == _login_code():   # remembered after a refresh
+        st.session_state.authed = True
+    else:
+        st.title("🎟️ Fundraiser draw")
+        pw = st.text_input("Password", type="password")
+        if pw:
+            if pw == _app_password():
+                st.session_state.authed = True
+                st.query_params["k"] = _login_code()  # keeps you logged in when the page is refreshed
+                st.rerun()
+            st.error("Wrong password.")
+        st.stop()
+
+
+def load_state():
+    try:
+        data = json.loads(STATE_FILE.read_text())
+        return {**DEFAULT, **data}
+    except Exception:
+        return json.loads(json.dumps(DEFAULT))
+
+
+def save():
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(st.session_state.S, indent=1))
+
+
+if "S" not in st.session_state:
+    st.session_state.S = load_state()
+S = st.session_state.S
+for _k, _v in DEFAULT.items():  # older saved data may miss newer settings
+    if _k not in S:
+        S[_k] = json.loads(json.dumps(_v))
+S["tiers"] = [t for t in S["tiers"] if int(t.get("Amount") or 0) > 0]  # no $0 tickets
+_drawn = {r["Name"]: r["Amount"] for r in S["results"]}
+S["own"] = {k: v for k, v in S["own"].items() if _drawn.get(k) is not None and v != _drawn[k]}
+S["tiers"] = sorted(S["tiers"], key=lambda t: (int(t.get("Count") or 0) == 0, int(t["Amount"])))
+
+
+def bump():
+    S["ver"] += 1
+    save()
+
+
+def money(v):
+    v = int(v or 0)
+    return "Free pass" if v == 0 else f"${v:,}"
+
+
+# ---------- screenshot reading ----------
+JUNK = {
+    "participants", "mute", "unmute", "mute all", "unmute all", "invite", "more",
+    "host", "co-host", "me", "raise hand", "waiting room", "in the meeting",
+    "chat", "share screen", "record", "reactions", "leave", "end", "view",
+    "search", "stop video", "start video", "security", "apps", "whiteboards",
+}
+
+
+def clean_name(s):
+    s = re.sub(r"\((host|co-host|me|guest)[^)]*\)", "", s, flags=re.I)
+    s = re.sub(r"[^\w\s.'\-ሀ-፿]", " ", s)  # keep Latin + Ge'ez letters
+    return re.sub(r"\s+", " ", s).strip(" .-")
+
+
+def get_api_key():
+    try:
+        return st.secrets["ANTHROPIC_API_KEY"]
+    except Exception:
+        return os.getenv("ANTHROPIC_API_KEY", "")
+
+
+def read_with_claude(img_bytes, media_type):
+    import anthropic
+
+    client = anthropic.Anthropic(api_key=get_api_key())
+    prompt = (
+        "This is a screenshot from a Zoom meeting (participant panel or gallery view). "
+        "List every participant's display name exactly as written, including names in "
+        "Amharic/Ge'ez script. Drop labels like (Host), (me), (Co-host) and any buttons or "
+        "menu text. Reply with ONLY a JSON array of strings."
+    )
+    msg = client.messages.create(
+        model=MODEL,
+        max_tokens=2000,
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": media_type,
+                                             "data": base64.b64encode(img_bytes).decode()}},
+                {"type": "text", "text": prompt},
+            ],
+        }],
+    )
+    text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+    m = re.search(r"\[.*\]", text, re.S)
+    return [clean_name(n) for n in json.loads(m.group(0))] if m else []
+
+
+def _key(name):
+    """Normalize a name for comparison: lowercase, no punctuation or extra spaces."""
+    return re.sub(r"[^\wሀ-፿]+", " ", name.lower()).strip()
+
+
+def merge_names(names, cutoff=0.88):
+    """Add only new people. Skips exact repeats and near-identical spellings."""
+    known = [_key(p["Name"]) for p in S["people"]]
+    added, skipped = [], []
+    for n in names:
+        k = _key(n)
+        if not k:
+            continue
+        match = difflib.get_close_matches(k, known, n=1, cutoff=cutoff)
+        if match:
+            skipped.append((n, S["people"][known.index(match[0])]["Name"]))
+            continue
+        S["people"].append({"Name": n, "In lottery": False})
+        known.append(k)
+        added.append(n)
+    bump()
+    st.session_state.skipped = skipped
+    return len(added)
+
+
+# ---------- draw logic ----------
+def lottery_names():
+    return [p["Name"] for p in S["people"] if p.get("In lottery")]
+
+
+def ticket_list(tiers):
+    t = []
+    for row in tiers:
+        t += [int(row["Amount"] or 0)] * int(row["Count"] or 0)
+    return sorted(t, reverse=True)
+
+
+def fingerprint(tiers, players):
+    blob = json.dumps({"t": ticket_list(tiers), "p": sorted(players)})
+    return hashlib.sha256(blob.encode()).hexdigest()[:12].upper()
+
+
+def _even_counts(amts, n, goal):
+    """Counts >= 1 for every amount, total tickets n, total money goal, as even as possible."""
+    from math import gcd
+    k = len(amts)
+    n2, goal2 = n - k, goal - sum(amts)          # give each amount 1 ticket first
+    if n2 < 0 or goal2 < 0:
+        return None
+    g = 0
+    for a in amts + [goal2]:
+        g = gcd(g, int(a))
+    g = g or 1
+    if goal2 % g:
+        return None
+    T, units, target = goal2 // g, [a // g for a in amts], n2 / k
+    states = {(0, 0): (0.0, ())}
+    for u in units:
+        nxt = {}
+        for (cnt, tot), (cost, counts) in states.items():
+            for c in range(0, n2 - cnt + 1):
+                t2 = tot + u * c
+                if t2 > T:
+                    break
+                key = (cnt + c, t2)
+                cand = (cost + (c - target) ** 2, counts + (c,))
+                if key not in nxt or cand[0] < nxt[key][0]:
+                    nxt[key] = cand
+        states = nxt
+        if len(states) > 400000:
+            return None
+    best = states.get((n2, T))
+    return ([c + 1 for c in best[1]], best[0]) if best else None
+
+
+def suggest_counts(amounts, n, goal):
+    """Even spread: use every amount at least once. If impossible, drop as few amounts as
+    possible (smallest first when the average is high, largest first when it is low).
+    Returns (rows, dropped_amounts) or (None, None)."""
+    from itertools import combinations
+    amts = sorted({int(a) for a in amounts if a is not None and a >= 0})
+    if not amts or n <= 0:
+        return None, None
+    avg = goal / n
+    for keep in range(len(amts), 0, -1):
+        found = []
+        for sub in combinations(amts, keep):
+            res = _even_counts(list(sub), n, goal)
+            if res:
+                dropped = [a for a in amts if a not in sub]
+                # most even counts first; then prefer dropping amounts far from the average
+                found.append((res[1], -sum(abs(a - avg) for a in dropped), sub, res[0], dropped))
+        if found:
+            _, _, sub, counts, dropped = min(found, key=lambda f: (f[0], f[1]))
+            cmap = dict(zip(sub, counts))
+            return [(a, cmap.get(a, 0)) for a in amts], dropped
+    return None, None
+
+
+def sort_tiers(tiers):
+    """Merge rows with the same amount and sort small → large.
+    A new row with no count yet stays at the bottom until its count is typed."""
+    merged, pending = {}, []
+    for t in tiers:
+        if t["Count"] > 0:
+            merged[t["Amount"]] = merged.get(t["Amount"], 0) + t["Count"]
+        else:
+            pending.append(t)
+    rows = [{"Amount": a, "Count": c} for a, c in sorted(merged.items())]
+    return rows + [t for t in pending if t["Amount"] not in merged]
+
+
+def people_summary():
+    n_all, n_lot = len(S["people"]), len(lottery_names())
+    a, b, c = st.columns(3)
+    a.metric("Total participants", n_all)
+    b.metric("Lottery players", n_lot)
+    c.metric("Supporters (not in lottery)", n_all - n_lot)
+
+
+def big_ticket(num, name, amount, spinning=False):
+    return f"""
+<div style="background:#8e1238;border-radius:14px;padding:28px 12px;display:grid;place-items:center">
+ <div style="background:#ffd447;color:#17121a;border-radius:10px;padding:28px;width:min(100%,640px);
+      text-align:center;opacity:{0.8 if spinning else 1}">
+  {f'<img src="{S["logo"]}" style="height:56px;margin-bottom:8px;border-radius:6px">' if S.get("logo") else ""}
+  <div style="font-size:15px;font-weight:600">{html.escape(num)}</div>
+  <div style="font-size:clamp(22px,4vw,36px);font-weight:700;margin:8px 0">{html.escape(name)}</div>
+  <div style="font-size:clamp(52px,9vw,100px);font-weight:800;line-height:1">{html.escape(amount)}</div>
+ </div>
+</div>"""
+
+
+# ---------- sidebar ----------
+with st.sidebar:
+    if S["logo"]:
+        st.image(S["logo"], width=120)
+    else:
+        st.header("🎟️ Fundraiser draw")
+    with st.expander("🖼️ Logo"):
+        logo = st.file_uploader("Upload logo", type=["png", "jpg", "jpeg", "webp"], key=f"logo{S['ver']}",
+                                label_visibility="collapsed")
+        if logo:
+            S["logo"] = f"data:{logo.type};base64," + base64.b64encode(logo.getvalue()).decode()
+            bump()
+            st.rerun()
+        if S["logo"] and st.button("Remove logo"):
+            S["logo"] = ""
+            bump()
+            st.rerun()
+    ev = st.text_input("Event name", S["event"])
+    goal = st.number_input("Goal ($)", min_value=0, step=500, value=int(S["goal"]),
+                           disabled=bool(S["lock"]))
+    if ev != S["event"] or goal != S["goal"]:
+        S["event"], S["goal"] = ev, int(goal)
+        save()
+    n_lot = len(lottery_names())
+    st.metric("Participants", len(S["people"]))
+    st.metric("Lottery players / supporters", f"{n_lot} / {len(S['people']) - n_lot}")
+    st.divider()
+    if st.checkbox("Show reset options"):
+        if st.button("Reset draw only (keep names)"):
+            S.update(lock=None, results=[], pledges=[], paid={}, own={})
+            st.session_state.pop("spin", None)
+            bump()
+            st.rerun()
+        if st.button("Start over (delete everything)", type="primary"):
+            st.session_state.S = json.loads(json.dumps(DEFAULT))
+            st.session_state.S["ver"] = S["ver"] + 1
+            S = st.session_state.S
+            save()
+            st.rerun()
+
+_logo = f'<img src="{S["logo"]}" style="height:72px;width:72px;object-fit:contain">' if S["logo"] else ""
+st.markdown(f'''<div style="display:flex;align-items:center;gap:20px;background:#fff;border:1px solid #dbe4f3;
+  border-left:8px solid #0b4ea2;border-radius:14px;padding:16px 26px;margin:0 0 14px;
+  box-shadow:0 4px 18px rgba(11,78,162,.12)">{_logo}
+  <div style="color:#0b4ea2;font-size:clamp(26px,3.4vw,42px);font-weight:800;line-height:1.1;
+       letter-spacing:.2px">{html.escape(S["event"])}</div></div>''', unsafe_allow_html=True)
+locked = bool(S["lock"])
+tab1, tab2, tab3 = st.tabs(["Participants", "Tickets", "Live draw"])
+
+# ---------- 1. participants ----------
+with tab1:
+    shots = []
+    if not locked:
+        st.markdown("**Paste Zoom screenshots** (Ctrl+V)")
+        val = paste_zone(key=f"paste{S['ver']}", default=None)
+        for i, src in enumerate((val or {}).get("images", [])):
+            head, _, data = src.partition(",")
+            mt = head.split(":")[1].split(";")[0] if ":" in head else "image/png"
+            shots.append((f"screenshot {i + 1}", base64.b64decode(data), mt))
+        if st.button("Read", disabled=not shots, type="primary"):
+            if not get_api_key():
+                st.error("ANTHROPIC_API_KEY is missing. Add it to the .env file and restart the app.")
+            else:
+                found, errors = [], []
+                with st.spinner("Reading names…"):
+                    for name, b, mt in shots:
+                        try:
+                            found += read_with_claude(b, mt)
+                        except Exception as e:
+                            errors.append("The API key in .env was rejected." if "401" in str(e)
+                                          else f"{name}: {e}")
+                            if "401" in str(e):
+                                break
+                for e in errors:
+                    st.error(e)
+                if found:
+                    added = merge_names(found)
+                    skipped = st.session_state.pop("skipped", [])
+                    st.session_state.toasts = [f"✅ Added {added} new name(s)"] + (
+                        [f"Skipped {len(skipped)} already listed: " + ", ".join(n for n, _ in skipped)]
+                        if skipped else [])
+                    st.rerun()
+                elif not errors:
+                    st.warning("No names found. Try a clearer screenshot of the Participants panel.")
+    for t in st.session_state.pop("toasts", []):
+        st.toast(t)
+
+    st.subheader("Participant list")
+    people_summary()
+    st.caption("Tick **In lottery** for each lottery player. Everyone not ticked is a supporter.")
+    df = pd.DataFrame(S["people"], columns=["Name", "In lottery"])
+    edited = st.data_editor(
+        df, num_rows="dynamic", width="stretch", disabled=locked, key=f"ppl{S['ver']}",
+        column_config={"In lottery": st.column_config.CheckboxColumn(default=False)})
+    rows = []
+    for r in edited.to_dict("records"):
+        name = str(r.get("Name") or "").strip()
+        if name and name.lower() != "nan":
+            rows.append({"Name": name, "In lottery": bool(r.get("In lottery") is True)})
+    if rows != S["people"] and not locked:
+        S["people"] = rows
+        bump()
+        st.rerun()
+
+# ---------- 2. tickets ----------
+with tab2:
+    people_summary()
+    n_lot = len(lottery_names())
+    st.markdown(f"**Goal: \\${S['goal']:,}** — give each of the **{n_lot} lottery players** one amount.")
+
+    tdf = pd.DataFrame(S["tiers"], columns=["Amount", "Count"])
+    tdf["Subtotal"] = tdf["Amount"].fillna(0) * tdf["Count"].fillna(0)
+    ed = st.data_editor(tdf, num_rows="dynamic", disabled=["Subtotal"] if not locked else True,
+                        key=f"tiers{S['ver']}", width="stretch", column_config={
+                            "Amount": st.column_config.NumberColumn("Amount ($)", min_value=1, step=50,
+                                                                    format="$%d"),
+                            "Count": st.column_config.NumberColumn("Number of lottery players",
+                                                                   min_value=0, step=1),
+                            "Subtotal": st.column_config.NumberColumn("Subtotal", format="$%d")})
+    tiers = sort_tiers([{"Amount": int(r["Amount"] or 0), "Count": int(r["Count"] or 0)}
+                        for r in ed[["Amount", "Count"]].fillna(0).to_dict("records")
+                        if int(r["Amount"] or 0) > 0])
+    if tiers != S["tiers"] and not locked:
+        S["tiers"] = tiers
+        bump()
+        st.rerun()
+
+    tk = ticket_list(S["tiers"])
+    total = sum(tk)
+    st.dataframe(pd.DataFrame([{"Amount": "TOTAL", "Number of lottery players": len(tk), "Subtotal": total}]),
+                 hide_index=True, width="stretch",
+                 column_config={"Subtotal": st.column_config.NumberColumn("Subtotal", format="$%d")})
+
+    ok_count, ok_total = len(tk) == n_lot and n_lot > 0, total == S["goal"]
+    ok_tick = True  # lottery players come straight from the ticked names
+    line = (f"Players: **{len(tk)}** (need {n_lot}) {'✓' if ok_count else '✗'}   ·   "
+            f"Total: **\\${total:,}** (goal \\${S['goal']:,}) {'✓' if ok_total else '✗'}"
+            + ("" if ok_count and ok_total else "   — both must be ✓ to start the Live draw"))
+    (st.success if ok_count and ok_total else st.error)(line)
+    if not (ok_count and ok_total) and n_lot and not locked:
+        if st.button("Fix the numbers for me (even spread)"):
+            sol, dropped = suggest_counts([t["Amount"] for t in S["tiers"]], n_lot, S["goal"])
+            if sol:
+                S["tiers"] = [{"Amount": a, "Count": c} for a, c in sol]
+                if dropped:
+                    st.session_state.fixnote = ("Could not use every amount: "
+                                                + ", ".join(f"\\${a:,}" for a in dropped)
+                                                + f" set to 0 to reach \\${S['goal']:,} with {n_lot} players.")
+                bump()
+                st.rerun()
+            st.warning("Not possible with these amounts. Add another amount row or change the goal.")
+    if st.session_state.get("fixnote"):
+        st.info(st.session_state.pop("fixnote"))
+
+    if st.button("💾 Save", type="primary", disabled=locked):
+        save()
+        st.toast("✅ Tickets saved")
+
+# ---------- 3. live draw ----------
+WHEEL_COLORS = ["#8e1238", "#ffd447", "#1f6f8b", "#e07a2f", "#3c9d5d", "#6a3d9a", "#c2185b", "#2a9d8f"]
+
+
+def wheel_html(tickets, target, name, amount, animate, logo):
+    """Spinning wheel: one slice per ticket; lands on slice `target` after 5 s."""
+    amounts = sorted(set(tickets))
+    color = {a: WHEEL_COLORS[i % len(WHEEL_COLORS)] for i, a in enumerate(amounts)}
+    data = json.dumps({"t": tickets, "target": target, "animate": animate,
+                       "colors": [color[a] for a in tickets]})
+    name_js, amount_js = json.dumps(name), json.dumps(money(amount))
+    logo_tag = f'<img id="logo" src="{logo}">' if logo else ""
+    return f"""
+<div style="display:flex;flex-direction:column;align-items:center;font-family:'Source Sans Pro',sans-serif">
+ <div style="position:relative;width:440px;height:440px">
+  <div style="position:absolute;left:50%;top:-6px;transform:translateX(-50%);z-index:3;width:0;height:0;
+       border-left:20px solid transparent;border-right:20px solid transparent;border-top:38px solid #17121a"></div>
+  <canvas id="w" width="880" height="880" style="width:440px;height:440px;border-radius:50%;
+       box-shadow:0 8px 24px #0004"></canvas>
+  <div style="position:absolute;inset:0;display:grid;place-items:center;pointer-events:none">
+   <div style="width:90px;height:90px;border-radius:50%;background:#fff;display:grid;place-items:center;
+        box-shadow:0 2px 8px #0003;overflow:hidden">{logo_tag or '🎟️'}</div></div>
+ </div>
+ <div id="res" style="margin-top:18px;text-align:center;min-height:96px">
+  <div id="nm" style="font-size:30px;font-weight:700;color:#17121a"></div>
+  <div id="am" style="font-size:56px;font-weight:800;color:#8e1238;line-height:1.1"></div>
+ </div>
+</div>
+<style>#logo{{width:80px;height:80px;object-fit:contain}} body{{margin:0}}</style>
+<script>
+const D = {data}, n = D.t.length, cv = document.getElementById('w'), cx = cv.getContext('2d');
+const R = 440, seg = 2 * Math.PI / n;
+function draw(rot) {{
+  cx.clearRect(0, 0, 880, 880);
+  for (let i = 0; i < n; i++) {{
+    const a0 = rot + i * seg - Math.PI / 2, a1 = a0 + seg;
+    cx.beginPath(); cx.moveTo(R, R); cx.arc(R, R, R - 4, a0, a1); cx.closePath();
+    cx.fillStyle = D.colors[i]; cx.fill(); cx.strokeStyle = '#fff'; cx.lineWidth = 4; cx.stroke();
+    cx.save(); cx.translate(R, R); cx.rotate(a0 + seg / 2);
+    cx.fillStyle = D.colors[i] === '#ffd447' ? '#17121a' : '#fff';
+    cx.font = 'bold ' + Math.max(20, Math.min(44, 520 / n + 14)) + 'px sans-serif';
+    cx.textAlign = 'right'; cx.textBaseline = 'middle';
+    cx.fillText('$' + D.t[i].toLocaleString('en-US'), R - 92, 0); cx.restore();
+  }}
+}}
+// final angle puts the middle of the target slice under the arrow (top)
+const finalRot = -(D.target * seg + seg / 2) + 2 * Math.PI * 12;
+function show() {{ document.getElementById('nm').textContent = {name_js};
+                   document.getElementById('am').textContent = {amount_js}; }}
+if (!D.animate) {{ draw(finalRot); show(); }}
+else {{
+  const T = 5000, t0 = performance.now(), ease = x => 1 - Math.pow(1 - x, 4);
+  document.getElementById('nm').textContent = {name_js};
+  (function step(now) {{
+    const x = Math.min(1, (now - t0) / T); draw(finalRot * ease(x));
+    if (x < 1) requestAnimationFrame(step); else show();
+  }})(t0);
+}}
+</script>"""
+
+
+def remaining_tickets():
+    left = list(ticket_list(S["lock"]["tiers"]))
+    for r in S["results"]:
+        if r["Amount"] in left:
+            left.remove(r["Amount"])
+    return left
+
+
+def spin_for(name):
+    """Called when a name is clicked: start the draw if needed, pick a ticket, remember the spin."""
+    if not S["lock"]:
+        S["lock"] = {"goal": S["goal"], "tiers": S["tiers"], "players": sorted(lottery_names())}
+        S.update(results=[], pledges=[], paid={})
+    left = remaining_tickets()
+    if not left or any(r["Name"] == name for r in S["results"]):
+        return
+    order = left[:]
+    random.SystemRandom().shuffle(order)               # slice order on the wheel
+    target = random.SystemRandom().randrange(len(order))  # the winning slice
+    S["results"].append({"Name": name, "Amount": order[target]})
+    st.session_state.spin = {"t": order, "target": target, "name": name, "amount": order[target],
+                             "animate": True}
+    bump()
+
+
+def build_report():
+    """Excel report: results with helpers + TOTAL row + summary, plus helpers and participants sheets."""
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    by_player = {}
+    for p in S["pledges"]:
+        by_player.setdefault(p["Helping"], []).append(p)
+    n_h = max([len(v) for v in by_player.values()] + [1])
+    rows = []
+    for r in S["results"]:
+        own = int(S["own"].get(r["Name"], r["Amount"]) or 0)
+        hs = by_player.get(r["Name"], [])
+        row = {"Lottery player": r["Name"], "Drawn": r["Amount"],
+               "Changed amount": S["own"].get(r["Name"]), "Player gives": own}
+        for k in range(n_h):
+            row[f"Helper {k + 1}"] = hs[k]["Helper"] if k < len(hs) else ""
+            row[f"Amount {k + 1}"] = hs[k]["Amount"] if k < len(hs) else None
+        helped = sum(int(h["Amount"] or 0) for h in hs)
+        row.update({"Helpers total": helped, "Total raised": own + helped,
+                    "Paid": "Yes" if S["paid"].get(r["Name"]) else "No"})
+        rows.append(row)
+    df = pd.DataFrame(rows)
+    money_cols = ["Drawn", "Changed amount", "Player gives", "Helpers total", "Total raised"] + [f"Amount {k + 1}" for k in range(n_h)]
+    total = {c: "" for c in df.columns}
+    total["Lottery player"] = "TOTAL"
+    for c in money_cols:
+        total[c] = int(pd.to_numeric(df[c], errors="coerce").fillna(0).sum()) if len(df) else 0
+    total["Changed amount"] = ""
+    total["Paid"] = f'{sum(1 for r in S["results"] if S["paid"].get(r["Name"]))} of {len(S["results"])}'
+    df = pd.concat([df, pd.DataFrame([total])], ignore_index=True)
+
+    goal = (S["lock"] or {}).get("goal", S["goal"])
+    raised = total["Total raised"] if len(rows) else 0
+    paid_amt = sum(r["Total raised"] for r in rows if r["Paid"] == "Yes")
+    summary = pd.DataFrame([["Goal", goal], ["Players give", total.get("Player gives", 0)],
+                            ["Helpers give", total.get("Helpers total", 0)], ["Total raised", raised],
+                            ["Paid so far", paid_amt],
+                            ["% of goal", f"{raised / goal:.0%}" if goal else ""],
+                            ["Lottery players", len(rows)],
+                            ["Total participants", len(S["people"])]], columns=["Summary", "Value"])
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        df.to_excel(xw, sheet_name="Report", index=False, startrow=2)
+        summary.to_excel(xw, sheet_name="Report", index=False, startrow=len(df) + 5)
+        pd.DataFrame(S["pledges"], columns=["Helper", "Helping", "Amount"]).to_excel(
+            xw, sheet_name="Helpers", index=False)
+        pd.DataFrame([{"Name": p["Name"], "Role": "Lottery" if p.get("In lottery") else "Supporter"}
+                      for p in S["people"]]).to_excel(xw, sheet_name="Participants", index=False)
+        ws = xw.sheets["Report"]
+        ws["A1"] = S["event"]
+        ws["A1"].font = Font(size=16, bold=True, color="0B4EA2")
+        blue, bold_w = PatternFill("solid", fgColor="0B4EA2"), Font(bold=True, color="FFFFFF")
+        for c in ws[3]:
+            c.fill, c.font = blue, bold_w
+        tot_row = 3 + len(df)
+        for c in ws[tot_row]:
+            c.font, c.fill = Font(bold=True), PatternFill("solid", fgColor="DBE4F3")
+        for c in ws[len(df) + 6]:
+            c.fill, c.font = blue, bold_w
+        idx = {name: i + 1 for i, name in enumerate(df.columns)}
+        for name in money_cols:
+            col = get_column_letter(idx[name])
+            for r in range(4, tot_row + 1):
+                ws[f"{col}{r}"].number_format = '"$"#,##0'
+        for r in range(len(df) + 7, len(df) + 12):
+            ws[f"B{r}"].number_format = '"$"#,##0'
+        for i, name in enumerate(df.columns, 1):
+            ws.column_dimensions[get_column_letter(i)].width = max(12, len(str(name)) + 4)
+        ws.column_dimensions["A"].width = 24
+        for row in ws.iter_rows(min_row=3):
+            for c in row:
+                c.alignment = Alignment(vertical="center")
+    return buf.getvalue()
+
+
+def results_with_helpers():
+    """Editable draw results: up to N helpers per lottery player, each with their own amount."""
+    st.subheader("Results · helpers · payments")
+    n_h = st.number_input("Helpers per person (max)", 1, 6, int(S.get("helper_cols", 2)), key="helper_cols_in",
+                          help="How many helpers one person can have. Add more if needed.")
+    if n_h != S.get("helper_cols"):
+        S["helper_cols"] = int(n_h)
+        bump()
+        st.rerun()
+
+    by_player = {}
+    for p in S["pledges"]:
+        by_player.setdefault(p["Helping"], []).append(p)
+    rows = []
+    for i, r in enumerate(S["results"]):
+        chg = S["own"].get(r["Name"])                 # optional changed amount
+        own = r["Amount"] if chg is None else chg      # what the player gives
+        row = {"Lottery player": r["Name"], "Drawn": r["Amount"], "Changed amount": chg,
+               "Player gives": own}
+        hs = by_player.get(r["Name"], [])
+        for k in range(n_h):
+            row[f"Helper {k + 1}"] = hs[k]["Helper"] if k < len(hs) else None
+            row[f"Amount {k + 1}"] = hs[k]["Amount"] if k < len(hs) else None
+        helped = sum(int(h["Amount"] or 0) for h in hs)
+        row["Helpers total"] = helped
+        row["Total raised"] = int(own or 0) + helped
+        row["Paid"] = bool(S["paid"].get(r["Name"], False))
+        rows.append(row)
+    df = pd.DataFrame(rows)
+
+    names = [p["Name"] for p in S["people"]]
+    cfg = {"Lottery player": st.column_config.TextColumn(width=130),
+           "Drawn": st.column_config.NumberColumn(format="$%d", width=75),
+           "Changed amount": st.column_config.NumberColumn(
+               min_value=0, step=50, format="$%d", width=110,
+               help="Optional. Leave empty to use the drawn amount; type a number to change it."),
+           "Player gives": st.column_config.NumberColumn(format="$%d", width=95),
+           "Helpers total": st.column_config.NumberColumn(format="$%d", width=95),
+           "Total raised": st.column_config.NumberColumn(format="$%d", width=95),
+           "Paid": st.column_config.CheckboxColumn("Paid", width=60)}
+    for k in range(n_h):
+        cfg[f"Helper {k + 1}"] = st.column_config.SelectboxColumn(options=names, width=125)
+        cfg[f"Amount {k + 1}"] = st.column_config.NumberColumn(min_value=0, step=50, format="$%d",
+                                                                width=70)
+    ed = st.data_editor(df, hide_index=True, width="stretch", key=f"res{S['ver']}", column_config=cfg,
+                        disabled=["Lottery player", "Drawn", "Player gives", "Helpers total", "Total raised"])
+
+    pledges, paid, changed, own = [], {}, {}, {}
+    drawn_of = {r["Name"]: r["Amount"] for r in S["results"]}
+    for r in ed.to_dict("records"):
+        g = r.get("Changed amount")
+        name = r["Lottery player"]
+        if g is not None and g == g:
+            changed[name] = int(g)
+        own[name] = changed.get(name, drawn_of[name])
+        for k in range(n_h):
+            h, a = r.get(f"Helper {k + 1}"), r.get(f"Amount {k + 1}")
+            if isinstance(h, str) and h.strip():
+                pledges.append({"Helper": h, "Helping": r["Lottery player"],
+                                "Amount": int(a) if a == a and a is not None else 0})
+        paid[r["Lottery player"]] = bool(r.get("Paid"))
+    # keep helpers beyond the visible columns
+    shown = {r["Name"] for r in S["results"]}
+    for name, hs in by_player.items():
+        if name in shown and len(hs) > n_h:
+            pledges += hs[n_h:]
+    if pledges != S["pledges"] or paid != {k: bool(S["paid"].get(k)) for k in paid} or changed != S["own"]:
+        S["pledges"], S["paid"], S["own"] = pledges, {**S["paid"], **paid}, changed
+        bump()
+        st.rerun()
+
+    players_give = sum(own.values())
+    helped = sum(p["Amount"] for p in pledges)
+    per_person = {n: own.get(n, 0) + sum(p["Amount"] for p in pledges if p["Helping"] == n) for n in own}
+    paid_total = sum(v for n, v in per_person.items() if S["paid"].get(n))
+    goal = S["lock"]["goal"]
+    a, b, c, d = st.columns(4)
+    a.metric("Players give", f"${players_give:,}")
+    b.metric("Helpers give", f"${helped:,}")
+    c.metric("Total raised", f"${players_give + helped:,}", help=f"Goal ${goal:,}")
+    d.metric("Paid so far", f"${paid_total:,}")
+    st.progress(min(1.0, (players_give + helped) / goal) if goal else 0.0,
+                text=f"\\${players_give + helped:,} of \\${goal:,} goal")
+    st.download_button("⬇️ Download report (Excel)", build_report(),
+                       file_name=f"{re.sub(r'[^A-Za-z0-9]+', '_', S['event']).strip('_')}_report.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       type="primary")
+
+
+with tab3:
+    ready = ok_count and ok_total
+    if not S["lock"] and not ready:
+        st.warning("Finish the Tickets tab first (both checks must be ✓).")
+    else:
+        players = S["lock"]["players"] if S["lock"] else sorted(lottery_names())
+        done = {r["Name"] for r in S["results"]}
+        waiting = [p for p in players if p not in done]
+        if not waiting and not st.session_state.get("spin"):
+            st.success("All tickets drawn 🎉")
+        else:
+            left, right = st.columns([3, 2])
+            with right:
+                st.markdown(f"**Click a name to spin** · {len(waiting)} left")
+                cols = st.columns(2)
+                for i, p in enumerate(waiting):
+                    cols[i % 2].button(p, key=f"spin_{p}", on_click=spin_for, args=(p,), width="stretch")
+                if not waiting:
+                    st.success("All tickets drawn 🎉")
+            with left:
+                sp = st.session_state.get("spin")
+                if sp:
+                    components.html(wheel_html(sp["t"], sp["target"], sp["name"], sp["amount"],
+                                               sp["animate"], S["logo"]), height=600)
+                    sp["animate"] = False   # spin only once; later refreshes show the result still
+                elif waiting:
+                    preview = remaining_tickets() if S["lock"] else ticket_list(S["tiers"])
+                    components.html(wheel_html(preview, 0, "", 0, False, S["logo"])
+                                    .replace("show();", ""), height=600)
+        if S["results"]:
+            results_with_helpers()

@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  body{margin:0;font:14px/1.4 "Source Sans Pro",system-ui,sans-serif}
+  .wrap{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:2px}
+  #paste{display:inline-flex;align-items:center;gap:8px;padding:10px 18px;border-radius:999px;
+         background:linear-gradient(135deg,#8e1238,#c2185b);color:#fff;font-weight:700;cursor:text;
+         outline:none;caret-color:transparent;box-shadow:0 2px 8px #8e123855;white-space:nowrap;user-select:none}
+  #paste:focus{box-shadow:0 0 0 3px #ffd447}
+  #thumbs{display:flex;gap:8px;flex-wrap:wrap}
+  .t{position:relative}.t img{height:44px;border-radius:6px;border:2px solid #ffd447;display:block}
+  .t button{position:absolute;top:-7px;right:-7px;width:18px;height:18px;border-radius:50%;border:0;
+            background:#8e1238;color:#fff;cursor:pointer;font-size:12px;line-height:18px;padding:0}
+</style></head>
+<body>
+<div class="wrap">
+  <div id="paste" contenteditable="true" spellcheck="false">📋 Paste screenshot</div>
+  <div id="thumbs"></div>
+</div>
+<script>
+const send = (type, extra) => window.parent.postMessage(Object.assign({isStreamlitMessage: true, type}, extra), "*");
+const paste = document.getElementById("paste"), thumbs = document.getElementById("thumbs");
+const LABEL = paste.innerHTML;
+let images = [];
+
+function height() { send("streamlit:setFrameHeight", {height: document.body.scrollHeight + 6}); }
+function publish() {
+  thumbs.innerHTML = "";
+  images.forEach((src, i) => {
+    const d = document.createElement("div"); d.className = "t";
+    const im = document.createElement("img"); im.src = src; d.appendChild(im);
+    const x = document.createElement("button"); x.type = "button"; x.textContent = "×"; x.title = "Remove";
+    x.onclick = () => { images.splice(i, 1); publish(); };
+    d.appendChild(x); thumbs.appendChild(d);
+  });
+  paste.innerHTML = images.length ? `📋 ${images.length} pasted — paste more` : LABEL;
+  send("streamlit:setComponentValue", {value: {images, n: Date.now()}, dataType: "json"});
+  setTimeout(height, 60);
+}
+function addFiles(list) {
+  const files = [...list].filter(f => f && f.type && f.type.startsWith("image/"));
+  if (!files.length) return false;
+  let pending = files.length;
+  files.forEach(f => {
+    const r = new FileReader();
+    r.onload = () => { images.push(r.result); if (--pending === 0) publish(); };
+    r.readAsDataURL(f);
+  });
+  return true;
+}
+function handlePaste(e) {
+  const cd = e.clipboardData; if (!cd) return false;
+  if (addFiles([...cd.items].filter(i => i.kind === "file").map(i => i.getAsFile()))) return true;
+  const srcs = [...(cd.getData("text/html") || "").matchAll(/<img[^>]+src="(data:image\/[^"]+)"/gi)].map(m => m[1]);
+  if (srcs.length) { images.push(...srcs); publish(); return true; }
+  return false;
+}
+// the pill itself: Ctrl+V or right-click → Paste
+paste.addEventListener("paste", e => { e.preventDefault(); e.stopPropagation(); handlePaste(e); });
+paste.addEventListener("input", () => {
+  const img = paste.querySelector("img[src^='data:image']");
+  if (img) { images.push(img.src); publish(); } else { paste.innerHTML = images.length ? `📋 ${images.length} pasted — paste more` : LABEL; }
+});
+paste.addEventListener("keydown", e => { if (!(e.ctrlKey || e.metaKey)) e.preventDefault(); });
+paste.addEventListener("drop", e => e.preventDefault());
+// Ctrl+V anywhere on the page
+try {
+  const pdoc = window.parent.document;
+  if (window.parent.__pasteZoneHandler) pdoc.removeEventListener("paste", window.parent.__pasteZoneHandler);
+  window.parent.__pasteZoneHandler = e => {
+    const t = e.target;
+    if (t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT")) return;
+    if (handlePaste(e)) e.preventDefault();
+  };
+  pdoc.addEventListener("paste", window.parent.__pasteZoneHandler);
+} catch (err) { /* the pill still works */ }
+window.addEventListener("message", e => { if (e.data && e.data.type === "streamlit:render") height(); });
+send("streamlit:componentReady", {apiVersion: 1});
+height();
+</script>
+</body></html>
