@@ -25,6 +25,14 @@ try:  # read ANTHROPIC_API_KEY / APP_PASSWORD from a .env file next to app.py
 except ImportError:
     pass
 
+def setting(name, default=""):
+    """Read a value from Streamlit Secrets (online) or .env (on your computer)."""
+    try:
+        return st.secrets[name]
+    except Exception:
+        return os.getenv(name, default)
+
+
 # Paste (Ctrl+V) box for screenshots
 paste_zone = components.declare_component("paste_zone", path=str(Path(__file__).parent / "paste_zone"))
 
@@ -34,7 +42,7 @@ STATE_FILE = Path(os.getenv("STATE_FILE", "data/state.json"))
 MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 
 DEFAULT = {
-    "event": "Year-end fundraiser",
+    "event": setting("EVENT_NAME", "Year-end fundraiser"),
     "goal": 10000,
     "tiers": [
         {"Amount": 200, "Count": 2},
@@ -93,17 +101,34 @@ def load_state():
         return json.loads(json.dumps(DEFAULT))
 
 
+def _file_stamp():
+    try:
+        return STATE_FILE.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 def save():
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps(st.session_state.S, indent=1))
+    st.session_state.S_stamp = _file_stamp()
 
 
-if "S" not in st.session_state:
+# Every browser reloads the latest saved data, so one browser never overwrites another's changes
+if "S" not in st.session_state or st.session_state.get("S_stamp") != _file_stamp():
     st.session_state.S = load_state()
+    st.session_state.S_stamp = _file_stamp()
 S = st.session_state.S
 for _k, _v in DEFAULT.items():  # older saved data may miss newer settings
     if _k not in S:
         S[_k] = json.loads(json.dumps(_v))
+if not S["logo"]:  # a logo.png / logo.jpg uploaded to GitHub next to app.py is used automatically
+    for _f in ("logo.png", "logo.jpg", "logo.jpeg", "logo.webp"):
+        _p = Path(__file__).parent / _f
+        if _p.exists():
+            _mt = "image/jpeg" if _f.endswith(("jpg", "jpeg")) else f"image/{_f.rsplit('.', 1)[1]}"
+            S["logo"] = f"data:{_mt};base64," + base64.b64encode(_p.read_bytes()).decode()
+            break
 S["tiers"] = [t for t in S["tiers"] if int(t.get("Amount") or 0) > 0]  # no $0 tickets
 _drawn = {r["Name"]: r["Amount"] for r in S["results"]}
 S["own"] = {k: v for k, v in S["own"].items() if _drawn.get(k) is not None and v != _drawn[k]}
@@ -437,10 +462,19 @@ with tab2:
 
     ok_count, ok_total = len(tk) == n_lot and n_lot > 0, total == S["goal"]
     ok_tick = True  # lottery players come straight from the ticked names
-    line = (f"Players: **{len(tk)}** (need {n_lot}) {'✓' if ok_count else '✗'}   ·   "
-            f"Total: **\\${total:,}** (goal \\${S['goal']:,}) {'✓' if ok_total else '✗'}"
-            + ("" if ok_count and ok_total else "   — both must be ✓ to start the Live draw"))
-    (st.success if ok_count and ok_total else st.error)(line)
+    line = (f"Tickets: **{len(tk)}** · Lottery players: **{n_lot}** {'✓' if ok_count else ''}   ·   "
+            f"Tickets total: **\\${total:,}** · Goal: \\${S['goal']:,} {'✓' if ok_total else ''}")
+    if ok_count and ok_total:
+        st.success(line)
+    else:
+        notes = []
+        if len(tk) > n_lot:
+            notes.append(f"{len(tk) - n_lot} ticket(s) will stay on the wheel unused")
+        elif len(tk) < n_lot:
+            notes.append(f"{n_lot - len(tk)} player(s) will have no ticket left to spin")
+        if not ok_total:
+            notes.append("the tickets total is different from the goal")
+        st.info(line + "  \nNote: " + "; ".join(notes) + ". The draw can still start.")
     if not (ok_count and ok_total) and n_lot and not locked:
         if st.button("Fix the numbers for me (even spread)"):
             sol, dropped = suggest_counts([t["Amount"] for t in S["tiers"]], n_lot, S["goal"])
@@ -464,11 +498,11 @@ with tab2:
 WHEEL_COLORS = ["#8e1238", "#ffd447", "#1f6f8b", "#e07a2f", "#3c9d5d", "#6a3d9a", "#c2185b", "#2a9d8f"]
 
 
-def wheel_html(tickets, target, name, amount, animate, logo):
+def wheel_html(tickets, target, name, amount, animate, logo, show_result=True):
     """Spinning wheel: one slice per ticket; lands on slice `target` after 5 s."""
     amounts = sorted(set(tickets))
     color = {a: WHEEL_COLORS[i % len(WHEEL_COLORS)] for i, a in enumerate(amounts)}
-    data = json.dumps({"t": tickets, "target": target, "animate": animate,
+    data = json.dumps({"t": tickets, "target": target, "animate": animate, "showResult": show_result,
                        "colors": [color[a] for a in tickets]})
     name_js, amount_js = json.dumps(name), json.dumps(money(amount))
     logo_tag = f'<img id="logo" src="{logo}">' if logo else ""
@@ -507,7 +541,7 @@ function draw(rot) {{
 }}
 // final angle puts the middle of the target slice under the arrow (top)
 const finalRot = -(D.target * seg + seg / 2) + 2 * Math.PI * 12;
-function show() {{ document.getElementById('nm').textContent = {name_js};
+function show() {{ if (!D.showResult) return; document.getElementById('nm').textContent = {name_js};
                    document.getElementById('am').textContent = {amount_js}; }}
 if (!D.animate) {{ draw(finalRot); show(); }}
 else {{
@@ -712,13 +746,17 @@ def results_with_helpers():
 
 
 with tab3:
-    ready = ok_count and ok_total
+    ready = n_lot > 0 and len(tk) > 0
     if not S["lock"] and not ready:
-        st.warning("Finish the Tickets tab first (both checks must be ✓).")
+        st.warning("Tick at least one lottery player (Participants) and add tickets (Tickets).")
     else:
         players = S["lock"]["players"] if S["lock"] else sorted(lottery_names())
         done = {r["Name"] for r in S["results"]}
         waiting = [p for p in players if p not in done]
+        if S["lock"] and waiting and not remaining_tickets():
+            st.warning(f"No tickets left on the wheel — {len(waiting)} player(s) not drawn: "
+                       + ", ".join(waiting))
+            waiting = []
         if not waiting and not st.session_state.get("spin"):
             st.success("All tickets drawn 🎉")
         else:
@@ -738,7 +776,7 @@ with tab3:
                     sp["animate"] = False   # spin only once; later refreshes show the result still
                 elif waiting:
                     preview = remaining_tickets() if S["lock"] else ticket_list(S["tiers"])
-                    components.html(wheel_html(preview, 0, "", 0, False, S["logo"])
-                                    .replace("show();", ""), height=600)
+                    components.html(wheel_html(preview, 0, "", 0, False, S["logo"], show_result=False),
+                                    height=600)
         if S["results"]:
             results_with_helpers()
