@@ -66,47 +66,57 @@ DEFAULT = {
 
 
 # ---------- persistence ----------
-# ---------- optional password (set APP_PASSWORD in secrets when the app is online) ----------
-def _app_password():
-    try:
-        return st.secrets["APP_PASSWORD"]
-    except Exception:
-        return os.getenv("APP_PASSWORD", "")
-
-
-def _login_code():
-    return hashlib.sha256(("fundraiser|" + _app_password()).encode()).hexdigest()[:16]
-
-
-if _app_password() and not st.session_state.get("authed"):
-    if st.query_params.get("k") == _login_code():   # remembered after a refresh
-        st.session_state.authed = True
-    else:
-        st.title("🎟️ Fundraiser draw")
-        pw = st.text_input("Password", type="password")
-        if pw:
-            if pw == _app_password():
-                st.session_state.authed = True
-                st.query_params["k"] = _login_code()  # keeps you logged in when the page is refreshed
-                st.rerun()
-            st.error("Wrong password.")
-        st.stop()
-
-
-# ---------- which event (each group has its own space) ----------
+# ---------- password → which group (event) ----------
 def _slug(x):
     return re.sub(r"[^a-z0-9-]+", "-", str(x or "").strip().lower()).strip("-")[:40]
 
 
-EVENT = _slug(st.query_params.get("event") or setting("DEFAULT_EVENT", ""))
-if not EVENT:
-    st.title("🎟️ Fundraiser draw")
-    code = st.text_input("Event code", placeholder="e.g. mkdallas",
-                         help="Each group uses its own code. Same code = same names, tickets and results.")
-    if st.button("Open", type="primary", disabled=not _slug(code)):
-        st.query_params["event"] = _slug(code)
-        st.rerun()
-    st.stop()
+def _group_passwords():
+    """Each group's password opens only that group's data.
+    Secrets:  [EVENT_PASSWORDS]  mkdallas = "pw1"   companyx = "pw2"
+    or .env:  EVENT_PASSWORDS=mkdallas:pw1,companyx:pw2
+    Fallback: one APP_PASSWORD for a single group."""
+    groups = {}
+    try:
+        raw = st.secrets["EVENT_PASSWORDS"]
+        groups = {_slug(k): str(v) for k, v in dict(raw).items()}
+    except Exception:
+        env = os.getenv("EVENT_PASSWORDS", "")
+        for part in env.split(","):
+            if ":" in part:
+                k, v = part.split(":", 1)
+                groups[_slug(k)] = v.strip()
+    if not groups:
+        pw = str(setting("APP_PASSWORD", ""))
+        if pw:
+            groups = {_slug(setting("DEFAULT_EVENT", "main")) or "main": pw}
+    return {k: v for k, v in groups.items() if k and v}
+
+
+def _login_code(event, pw):
+    return event + "." + hashlib.sha256(f"fundraiser|{event}|{pw}".encode()).hexdigest()[:16]
+
+
+GROUPS = _group_passwords()
+if not GROUPS:                                        # no password set at all
+    st.session_state.event = _slug(setting("DEFAULT_EVENT", "main")) or "main"
+elif not st.session_state.get("event"):
+    k = st.query_params.get("k", "")
+    ev = k.split(".", 1)[0]
+    if ev in GROUPS and k == _login_code(ev, GROUPS[ev]):   # remembered after a refresh
+        st.session_state.event = ev
+    else:
+        st.title("🎟️ Fundraiser draw")
+        pw = st.text_input("Password", type="password")
+        if pw:
+            match = [g for g, p in GROUPS.items() if p == pw]
+            if match:
+                st.session_state.event = match[0]
+                st.query_params["k"] = _login_code(match[0], pw)   # stay logged in on refresh
+                st.rerun()
+            st.error("Wrong password.")
+        st.stop()
+EVENT = st.session_state.event
 
 
 # ---------- storage: online database (Supabase) if set, otherwise a file per event ----------
@@ -392,7 +402,7 @@ def big_ticket(num, name, amount, spinning=False):
 
 # ---------- sidebar ----------
 with st.sidebar:
-    st.caption(f"Event code: **{EVENT}**" + ("  ·  saved online ✓" if DB_URL else "  ·  saved on this computer"))
+    st.caption("Saved online ✓" if DB_URL else "Saved on this computer")
     if S["logo"]:
         st.image(S["logo"], width=120)
     else:
