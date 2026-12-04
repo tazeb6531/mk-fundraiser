@@ -45,11 +45,11 @@ DEFAULT = {
     "event": setting("EVENT_NAME", "Year-end fundraiser"),
     "goal": 10000,
     "tiers": [
-        {"Amount": 200, "Count": 2},
-        {"Amount": 300, "Count": 2},
-        {"Amount": 500, "Count": 2},
-        {"Amount": 800, "Count": 2},
-        {"Amount": 1000, "Count": 2},
+        {"Amount": 400, "Count": 4},
+        {"Amount": 500, "Count": 3},
+        {"Amount": 600, "Count": 3},
+        {"Amount": 700, "Count": 3},
+        {"Amount": 1000, "Count": 3},
     ],
     "people": [],      # {"Name", "In lottery"}
     "lock": None,      # frozen setup once the draw starts
