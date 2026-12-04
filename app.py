@@ -93,31 +93,104 @@ if _app_password() and not st.session_state.get("authed"):
         st.stop()
 
 
-def load_state():
-    try:
-        data = json.loads(STATE_FILE.read_text())
-        return {**DEFAULT, **data}
-    except Exception:
-        return json.loads(json.dumps(DEFAULT))
+# ---------- which event (each group has its own space) ----------
+def _slug(x):
+    return re.sub(r"[^a-z0-9-]+", "-", str(x or "").strip().lower()).strip("-")[:40]
 
 
-def _file_stamp():
+EVENT = _slug(st.query_params.get("event") or setting("DEFAULT_EVENT", ""))
+if not EVENT:
+    st.title("🎟️ Fundraiser draw")
+    code = st.text_input("Event code", placeholder="e.g. mkdallas",
+                         help="Each group uses its own code. Same code = same names, tickets and results.")
+    if st.button("Open", type="primary", disabled=not _slug(code)):
+        st.query_params["event"] = _slug(code)
+        st.rerun()
+    st.stop()
+
+
+# ---------- storage: online database (Supabase) if set, otherwise a file per event ----------
+DB_URL = str(setting("SUPABASE_URL", "")).rstrip("/")
+DB_KEY = str(setting("SUPABASE_KEY", ""))
+DB_TABLE = "fundraiser_events"
+
+
+def _db_headers():
+    return {"apikey": DB_KEY, "Authorization": f"Bearer {DB_KEY}", "Content-Type": "application/json"}
+
+
+def _event_file():
+    return STATE_FILE.parent / f"{EVENT}.json"
+
+
+def store_stamp():
+    """Last-saved marker for this event (changes on every save)."""
+    if DB_URL:
+        import requests
+        r = requests.get(f"{DB_URL}/rest/v1/{DB_TABLE}", headers=_db_headers(), timeout=10,
+                         params={"id": f"eq.{EVENT}", "select": "updated_at"})
+        r.raise_for_status()
+        rows = r.json()
+        return rows[0]["updated_at"] if rows else ""
     try:
-        return STATE_FILE.stat().st_mtime_ns
+        return str(_event_file().stat().st_mtime_ns)
     except OSError:
-        return 0
+        return ""
+
+
+def load_state():
+    data = None
+    if DB_URL:
+        import requests
+        r = requests.get(f"{DB_URL}/rest/v1/{DB_TABLE}", headers=_db_headers(), timeout=10,
+                         params={"id": f"eq.{EVENT}", "select": "data"})
+        r.raise_for_status()
+        rows = r.json()
+        data = rows[0]["data"] if rows else None
+    else:
+        try:
+            data = json.loads(_event_file().read_text())
+        except Exception:
+            data = None
+    return {**json.loads(json.dumps(DEFAULT)), **(data or {})}
 
 
 def save():
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(st.session_state.S, indent=1))
-    st.session_state.S_stamp = _file_stamp()
+    data = st.session_state.S
+    if DB_URL:
+        import datetime
+        import requests
+        stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        for attempt in range(3):
+            try:
+                r = requests.post(f"{DB_URL}/rest/v1/{DB_TABLE}", timeout=15,
+                                  headers={**_db_headers(), "Prefer": "resolution=merge-duplicates"},
+                                  json={"id": EVENT, "data": data, "updated_at": stamp})
+                r.raise_for_status()
+                st.session_state.S_stamp = stamp
+                return
+            except Exception as e:
+                err = e
+        st.error(f"⚠️ Could not save to the database: {err}. Your last change may not be saved — try again.")
+    else:
+        f = _event_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(data, indent=1))
+        st.session_state.S_stamp = store_stamp()
 
 
 # Every browser reloads the latest saved data, so one browser never overwrites another's changes
-if "S" not in st.session_state or st.session_state.get("S_stamp") != _file_stamp():
-    st.session_state.S = load_state()
-    st.session_state.S_stamp = _file_stamp()
+try:
+    _stamp = store_stamp()
+    if (st.session_state.get("S_event") != EVENT or "S" not in st.session_state
+            or st.session_state.get("S_stamp") != _stamp):
+        st.session_state.S = load_state()
+        st.session_state.S_stamp = _stamp
+        st.session_state.S_event = EVENT
+except Exception as e:
+    st.error(f"⚠️ Cannot reach the database ({e}). Check SUPABASE_URL / SUPABASE_KEY in Secrets, "
+             "or refresh the page.")
+    st.stop()
 S = st.session_state.S
 for _k, _v in DEFAULT.items():  # older saved data may miss newer settings
     if _k not in S:
@@ -316,6 +389,7 @@ def big_ticket(num, name, amount, spinning=False):
 
 # ---------- sidebar ----------
 with st.sidebar:
+    st.caption(f"Event code: **{EVENT}**" + ("  ·  saved online ✓" if DB_URL else "  ·  saved on this computer"))
     if S["logo"]:
         st.image(S["logo"], width=120)
     else:
