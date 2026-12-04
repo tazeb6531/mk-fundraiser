@@ -366,7 +366,7 @@ tab1, tab2, tab3 = st.tabs(["Participants", "Tickets", "Live draw"])
 # ---------- 1. participants ----------
 with tab1:
     shots = []
-    if not locked:
+    if True:  # also during the draw: new names are added as supporters
         st.markdown("**Paste Zoom screenshots** (Ctrl+V)")
         val = paste_zone(key=f"paste{S['ver']}", default=None)
         for i, src in enumerate((val or {}).get("images", [])):
@@ -404,19 +404,39 @@ with tab1:
     st.subheader("Participant list")
     people_summary()
     st.caption("Tick **In lottery** for each lottery player. Everyone not ticked is a supporter.")
-    df = pd.DataFrame(S["people"], columns=["Name", "In lottery"])
-    edited = st.data_editor(
-        df, num_rows="dynamic", width="stretch", disabled=locked, key=f"ppl{S['ver']}",
-        column_config={"In lottery": st.column_config.CheckboxColumn(default=False)})
-    rows = []
-    for r in edited.to_dict("records"):
-        name = str(r.get("Name") or "").strip()
-        if name and name.lower() != "nan":
-            rows.append({"Name": name, "In lottery": bool(r.get("In lottery") is True)})
-    if rows != S["people"] and not locked:
-        S["people"] = rows
-        bump()
-        st.rerun()
+    if not locked:
+        df = pd.DataFrame(S["people"], columns=["Name", "In lottery"])
+        edited = st.data_editor(
+            df, num_rows="dynamic", width="stretch", key=f"ppl{S['ver']}",
+            column_config={"In lottery": st.column_config.CheckboxColumn(default=False)})
+        rows = []
+        for r in edited.to_dict("records"):
+            name = str(r.get("Name") or "").strip()
+            if name and name.lower() != "nan":
+                rows.append({"Name": name, "In lottery": bool(r.get("In lottery") is True)})
+        if rows != S["people"]:
+            S["people"] = rows
+            bump()
+            st.rerun()
+    else:
+        lot = [p for p in S["people"] if p.get("In lottery")]
+        st.info("The draw has started, so lottery players are fixed: " + ", ".join(p["Name"] for p in lot)
+                + ".  \nYou can still add supporters / helpers below (add a row at the bottom).")
+        sup = pd.DataFrame([{"Name": p["Name"]} for p in S["people"] if not p.get("In lottery")],
+                           columns=["Name"])
+        ed_s = st.data_editor(sup, num_rows="dynamic", width="stretch", key=f"sup{S['ver']}",
+                              column_config={"Name": st.column_config.TextColumn("Supporter / helper name")})
+        lot_names = {p["Name"].lower() for p in lot}
+        new_sup, seen = [], set()
+        for r in ed_s.to_dict("records"):
+            n = str(r.get("Name") or "").strip()
+            if n and n.lower() != "nan" and n.lower() not in lot_names and n.lower() not in seen:
+                new_sup.append({"Name": n, "In lottery": False})
+                seen.add(n.lower())
+        if lot + new_sup != S["people"]:
+            S["people"] = lot + new_sup
+            bump()
+            st.rerun()
 
 # ---------- 2. tickets ----------
 with tab2:
@@ -625,42 +645,100 @@ def build_report():
     goal = (S["lock"] or {}).get("goal", S["goal"])
     raised = total["Total raised"] if len(rows) else 0
     paid_amt = sum(r["Total raised"] for r in rows if r["Paid"] == "Yes")
-    summary = pd.DataFrame([["Goal", goal], ["Players give", total.get("Player gives", 0)],
-                            ["Helpers give", total.get("Helpers total", 0)], ["Total raised", raised],
-                            ["Paid so far", paid_amt],
-                            ["% of goal", f"{raised / goal:.0%}" if goal else ""],
-                            ["Lottery players", len(rows)],
-                            ["Total participants", len(S["people"])]], columns=["Summary", "Value"])
+    n_paid = sum(1 for r in rows if r["Paid"] == "Yes")
+    # (label, value, kind) — kind: money / pct / count
+    summary = [("Goal", goal, "money"),
+               ("Drawn total (wheel)", total.get("Drawn", 0) if rows else 0, "money"),
+               ("Players give", total.get("Player gives", 0) if rows else 0, "money"),
+               ("Helpers give", total.get("Helpers total", 0) if rows else 0, "money"),
+               ("Total raised", raised, "money"),
+               ("Remaining to goal", max(0, goal - raised), "money"),
+               ("Above goal", max(0, raised - goal), "money"),
+               ("% of goal", (raised / goal) if goal else 0, "pct"),
+               ("Paid so far", paid_amt, "money"),
+               ("Not yet paid", raised - paid_amt, "money"),
+               ("People paid", f"{n_paid} of {len(rows)}", "text"),
+               ("Lottery players drawn", len(rows), "count"),
+               ("Helpers (entries)", len(S["pledges"]), "count"),
+               ("Total participants", len(S["people"]), "count")]
+
+    # helpers grouped by lottery player, with a subtotal per player
+    order = [r["Name"] for r in S["results"]]
+    grouped = []
+    for name in order:
+        hs = by_player.get(name, [])
+        for h in hs:
+            grouped.append(("" if grouped and grouped[-1][0] in (name, "") and grouped[-1][3] == name else name,
+                            h["Helper"], int(h["Amount"] or 0), name))
+        if hs:
+            grouped.append(("", f"Subtotal for {name}", sum(int(h["Amount"] or 0) for h in hs), name))
 
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         df.to_excel(xw, sheet_name="Report", index=False, startrow=2)
-        summary.to_excel(xw, sheet_name="Report", index=False, startrow=len(df) + 5)
-        pd.DataFrame(S["pledges"], columns=["Helper", "Helping", "Amount"]).to_excel(
-            xw, sheet_name="Helpers", index=False)
         pd.DataFrame([{"Name": p["Name"], "Role": "Lottery" if p.get("In lottery") else "Supporter"}
                       for p in S["people"]]).to_excel(xw, sheet_name="Participants", index=False)
         ws = xw.sheets["Report"]
         ws["A1"] = S["event"]
         ws["A1"].font = Font(size=16, bold=True, color="0B4EA2")
         blue, bold_w = PatternFill("solid", fgColor="0B4EA2"), Font(bold=True, color="FFFFFF")
+        light = PatternFill("solid", fgColor="DBE4F3")
+        money = '"$"#,##0'
         for c in ws[3]:
             c.fill, c.font = blue, bold_w
         tot_row = 3 + len(df)
         for c in ws[tot_row]:
-            c.font, c.fill = Font(bold=True), PatternFill("solid", fgColor="DBE4F3")
-        for c in ws[len(df) + 6]:
-            c.fill, c.font = blue, bold_w
+            c.font, c.fill = Font(bold=True), light
         idx = {name: i + 1 for i, name in enumerate(df.columns)}
         for name in money_cols:
             col = get_column_letter(idx[name])
             for r in range(4, tot_row + 1):
-                ws[f"{col}{r}"].number_format = '"$"#,##0'
-        for r in range(len(df) + 7, len(df) + 12):
-            ws[f"B{r}"].number_format = '"$"#,##0'
+                ws[f"{col}{r}"].number_format = money
+
+        # Summary block
+        r0 = tot_row + 3
+        ws.cell(r0, 1, "Summary"); ws.cell(r0, 2, "Value")
+        for c in (ws.cell(r0, 1), ws.cell(r0, 2)):
+            c.fill, c.font = blue, bold_w
+        for i, (label, val, kind) in enumerate(summary, 1):
+            ws.cell(r0 + i, 1, label)
+            cell = ws.cell(r0 + i, 2, val)
+            if kind == "money":
+                cell.number_format = money
+            elif kind == "pct":
+                cell.number_format = "0%"
+            if label in ("Total raised", "Remaining to goal"):
+                ws.cell(r0 + i, 1).font = Font(bold=True)
+                cell.font = Font(bold=True)
+
+        # Helpers by player block (to the right of the summary)
+        hc = 4
+        for j, head in enumerate(["Lottery player", "Helper", "Amount"]):
+            c = ws.cell(r0, hc + j, head)
+            c.fill, c.font = blue, bold_w
+        if grouped:
+            for i, (player, helper, amt, _) in enumerate(grouped, 1):
+                ws.cell(r0 + i, hc, player)
+                ws.cell(r0 + i, hc + 1, helper)
+                c = ws.cell(r0 + i, hc + 2, amt)
+                c.number_format = money
+                if str(helper).startswith("Subtotal for"):
+                    for k in range(3):
+                        ws.cell(r0 + i, hc + k).font = Font(bold=True)
+                        ws.cell(r0 + i, hc + k).fill = light
+            last = r0 + len(grouped) + 1
+            ws.cell(last, hc, "All helpers"); ws.cell(last, hc + 2, sum(int(p["Amount"] or 0) for p in S["pledges"]))
+            ws.cell(last, hc + 2).number_format = money
+            for k in range(3):
+                ws.cell(last, hc + k).font = Font(bold=True)
+        else:
+            ws.cell(r0 + 1, hc, "No helpers yet")
+
         for i, name in enumerate(df.columns, 1):
-            ws.column_dimensions[get_column_letter(i)].width = max(12, len(str(name)) + 4)
+            ws.column_dimensions[get_column_letter(i)].width = max(14, len(str(name)) + 4)
         ws.column_dimensions["A"].width = 24
+        ws.column_dimensions[get_column_letter(hc + 1)].width = max(
+            ws.column_dimensions[get_column_letter(hc + 1)].width or 14, 22)
         for row in ws.iter_rows(min_row=3):
             for c in row:
                 c.alignment = Alignment(vertical="center")
@@ -676,28 +754,6 @@ def results_with_helpers():
         S["helper_cols"] = int(n_h)
         bump()
         st.rerun()
-
-    # quick add: suggestions from the participant list, or any new name
-    known = sorted({p["Name"] for p in S["people"]} | {p["Helper"] for p in S["pledges"]})
-    with st.form("add_helper", clear_on_submit=True, border=True):
-        c1, c2, c3, c4 = st.columns([2, 2, 1, 1], vertical_alignment="bottom")
-        who = c1.selectbox("Lottery player", [r["Name"] for r in S["results"]], index=None,
-                           placeholder="Choose player")
-        helper = c2.selectbox("Helper", known, index=None, accept_new_options=True,
-                              placeholder="Type a name — list suggests, new names OK")
-        amt = c3.number_input("Amount ($)", min_value=0, step=50, value=None, placeholder="0")
-        add = c4.form_submit_button("➕ Add helper", type="primary", width="stretch")
-    if add:
-        if who and helper and str(helper).strip() and amt:
-            S["pledges"].append({"Helper": str(helper).strip(), "Helping": who, "Amount": int(amt)})
-            have = sum(1 for p in S["pledges"] if p["Helping"] == who)
-            if have > int(S.get("helper_cols", 2)):      # show enough helper columns
-                S["helper_cols"] = min(6, have)
-            bump()
-            st.session_state.toasts = [f"✅ {str(helper).strip()} helps {who} with ${int(amt):,}"]
-            st.rerun()
-        else:
-            st.warning("Choose the lottery player, the helper and an amount.")
 
     by_player = {}
     for p in S["pledges"]:
@@ -719,7 +775,8 @@ def results_with_helpers():
         rows.append(row)
     df = pd.DataFrame(rows)
 
-    names = [p["Name"] for p in S["people"]]
+    helper_names = sorted({p["Name"] for p in S["people"]} | {p["Helper"] for p in S["pledges"]},
+                          key=str.lower)
     cfg = {"Lottery player": st.column_config.TextColumn(width=130),
            "Drawn": st.column_config.NumberColumn(format="$%d", width=75),
            "Changed amount": st.column_config.NumberColumn(
@@ -730,8 +787,9 @@ def results_with_helpers():
            "Total raised": st.column_config.NumberColumn(format="$%d", width=95),
            "Paid": st.column_config.CheckboxColumn("Paid", width=60)}
     for k in range(n_h):
-        cfg[f"Helper {k + 1}"] = st.column_config.TextColumn(
-            width=125, help="Type any name — participant or not")
+        cfg[f"Helper {k + 1}"] = st.column_config.SelectboxColumn(
+            options=helper_names, width=125,
+            help="Type the first letters to find a name. New helper? Add the name in the Participants tab.")
         cfg[f"Amount {k + 1}"] = st.column_config.NumberColumn(min_value=0, step=50, format="$%d",
                                                                 width=70)
     ed = st.data_editor(df, hide_index=True, width="stretch", key=f"res{S['ver']}", column_config=cfg,
