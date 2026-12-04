@@ -517,7 +517,8 @@ def wheel_html(tickets, target, name, amount, animate, logo, show_result=True):
    <div style="width:90px;height:90px;border-radius:50%;background:#fff;display:grid;place-items:center;
         box-shadow:0 2px 8px #0003;overflow:hidden">{logo_tag or '🎟️'}</div></div>
  </div>
- <div id="res" style="margin-top:18px;text-align:center;min-height:96px">
+ <div id="res" style="margin-top:18px;text-align:center;min-height:96px;background:#fff;border-radius:14px;
+      padding:10px 28px;box-shadow:0 2px 10px #0002;min-width:260px">
   <div id="nm" style="font-size:30px;font-weight:700;color:#17121a"></div>
   <div id="am" style="font-size:56px;font-weight:800;color:#8e1238;line-height:1.1"></div>
  </div>
@@ -526,6 +527,7 @@ def wheel_html(tickets, target, name, amount, animate, logo, show_result=True):
 <script>
 const D = {data}, n = D.t.length, cv = document.getElementById('w'), cx = cv.getContext('2d');
 const R = 440, seg = 2 * Math.PI / n;
+if (!D.showResult) document.getElementById('res').style.display = 'none';
 function draw(rot) {{
   cx.clearRect(0, 0, 880, 880);
   for (let i = 0; i < n; i++) {{
@@ -697,7 +699,8 @@ def results_with_helpers():
            "Total raised": st.column_config.NumberColumn(format="$%d", width=95),
            "Paid": st.column_config.CheckboxColumn("Paid", width=60)}
     for k in range(n_h):
-        cfg[f"Helper {k + 1}"] = st.column_config.SelectboxColumn(options=names, width=125)
+        cfg[f"Helper {k + 1}"] = st.column_config.TextColumn(
+            width=125, help="Type any name — participant or not")
         cfg[f"Amount {k + 1}"] = st.column_config.NumberColumn(min_value=0, step=50, format="$%d",
                                                                 width=70)
     ed = st.data_editor(df, hide_index=True, width="stretch", key=f"res{S['ver']}", column_config=cfg,
