@@ -116,7 +116,10 @@ DB_TABLE = "fundraiser_events"
 
 
 def _db_headers():
-    return {"apikey": DB_KEY, "Authorization": f"Bearer {DB_KEY}", "Content-Type": "application/json"}
+    h = {"apikey": DB_KEY, "Content-Type": "application/json"}
+    if not DB_KEY.startswith("sb_"):          # old-style (JWT) keys also go in Authorization
+        h["Authorization"] = f"Bearer {DB_KEY}"
+    return h
 
 
 def _event_file():
@@ -861,9 +864,8 @@ def results_with_helpers():
            "Total raised": st.column_config.NumberColumn(format="$%d", width=95),
            "Paid": st.column_config.CheckboxColumn("Paid", width=60)}
     for k in range(n_h):
-        cfg[f"Helper {k + 1}"] = st.column_config.SelectboxColumn(
-            options=helper_names, width=125,
-            help="Type the first letters to find a name. New helper? Add the name in the Participants tab.")
+        cfg[f"Helper {k + 1}"] = st.column_config.TextColumn(
+            width=125, help="Type any name. New names are added to Participants as supporters.")
         cfg[f"Amount {k + 1}"] = st.column_config.NumberColumn(min_value=0, step=50, format="$%d",
                                                                 width=70)
     ed = st.data_editor(df, hide_index=True, width="stretch", key=f"res{S['ver']}", column_config=cfg,
@@ -880,7 +882,7 @@ def results_with_helpers():
         for k in range(n_h):
             h, a = r.get(f"Helper {k + 1}"), r.get(f"Amount {k + 1}")
             if isinstance(h, str) and h.strip():
-                pledges.append({"Helper": h, "Helping": r["Lottery player"],
+                pledges.append({"Helper": h.strip(), "Helping": r["Lottery player"],
                                 "Amount": int(a) if a == a and a is not None else 0})
         paid[r["Lottery player"]] = bool(r.get("Paid"))
     # keep helpers beyond the visible columns
@@ -890,6 +892,11 @@ def results_with_helpers():
             pledges += hs[n_h:]
     if pledges != S["pledges"] or paid != {k: bool(S["paid"].get(k)) for k in paid} or changed != S["own"]:
         S["pledges"], S["paid"], S["own"] = pledges, {**S["paid"], **paid}, changed
+        known = {p["Name"].lower() for p in S["people"]}
+        for p in pledges:                      # new helper names join the list as supporters
+            if p["Helper"].lower() not in known:
+                S["people"].append({"Name": p["Helper"], "In lottery": False})
+                known.add(p["Helper"].lower())
         bump()
         st.rerun()
 
