@@ -670,12 +670,34 @@ def build_report():
 def results_with_helpers():
     """Editable draw results: up to N helpers per lottery player, each with their own amount."""
     st.subheader("Results · helpers · payments")
-    n_h = st.number_input("Helpers per person (max)", 1, 6, int(S.get("helper_cols", 2)), key="helper_cols_in",
+    n_h = st.number_input("Helpers per person (max)", 1, 6, int(S.get("helper_cols", 2)), key=f"helper_cols_in{S['ver']}",
                           help="How many helpers one person can have. Add more if needed.")
     if n_h != S.get("helper_cols"):
         S["helper_cols"] = int(n_h)
         bump()
         st.rerun()
+
+    # quick add: suggestions from the participant list, or any new name
+    known = sorted({p["Name"] for p in S["people"]} | {p["Helper"] for p in S["pledges"]})
+    with st.form("add_helper", clear_on_submit=True, border=True):
+        c1, c2, c3, c4 = st.columns([2, 2, 1, 1], vertical_alignment="bottom")
+        who = c1.selectbox("Lottery player", [r["Name"] for r in S["results"]], index=None,
+                           placeholder="Choose player")
+        helper = c2.selectbox("Helper", known, index=None, accept_new_options=True,
+                              placeholder="Type a name — list suggests, new names OK")
+        amt = c3.number_input("Amount ($)", min_value=0, step=50, value=None, placeholder="0")
+        add = c4.form_submit_button("➕ Add helper", type="primary", width="stretch")
+    if add:
+        if who and helper and str(helper).strip() and amt:
+            S["pledges"].append({"Helper": str(helper).strip(), "Helping": who, "Amount": int(amt)})
+            have = sum(1 for p in S["pledges"] if p["Helping"] == who)
+            if have > int(S.get("helper_cols", 2)):      # show enough helper columns
+                S["helper_cols"] = min(6, have)
+            bump()
+            st.session_state.toasts = [f"✅ {str(helper).strip()} helps {who} with ${int(amt):,}"]
+            st.rerun()
+        else:
+            st.warning("Choose the lottery player, the helper and an amount.")
 
     by_player = {}
     for p in S["pledges"]:
