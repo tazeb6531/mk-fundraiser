@@ -132,6 +132,8 @@ if not S["logo"]:  # a logo.png / logo.jpg uploaded to GitHub next to app.py is 
 S["tiers"] = [t for t in S["tiers"] if int(t.get("Amount") or 0) > 0]  # no $0 tickets
 _drawn = {r["Name"]: r["Amount"] for r in S["results"]}
 S["own"] = {k: v for k, v in S["own"].items() if _drawn.get(k) is not None and v != _drawn[k]}
+for _t in S["tiers"]:
+    _t.setdefault("Keep", False)
 S["tiers"] = sorted(S["tiers"], key=lambda t: (int(t.get("Count") or 0) == 0, int(t["Amount"])))
 
 
@@ -236,73 +238,58 @@ def fingerprint(tiers, players):
     return hashlib.sha256(blob.encode()).hexdigest()[:12].upper()
 
 
-def _even_counts(amts, n, goal):
-    """Counts >= 1 for every amount, total tickets n, total money goal, as even as possible."""
+def suggest_counts(amounts, n, goal):
+    """Share n tickets over the user's own amounts (never adds or changes an amount).
+    - every amount is used at least once (when there are enough players)
+    - total = goal if possible, else the smallest total just above the goal,
+      else (goal out of reach) the highest possible total
+    - counts as even as possible
+    Returns (rows [(amount, count)], total) or (None, None)."""
     from math import gcd
-    k = len(amts)
-    n2, goal2 = n - k, goal - sum(amts)          # give each amount 1 ticket first
-    if n2 < 0 or goal2 < 0:
-        return None
+    amts = sorted({int(a) for a in amounts if a is not None and int(a) > 0})
+    if not amts or n <= 0:
+        return None, None
+    base = 1 if n >= len(amts) else 0          # give each amount one ticket first
+    n2 = n - base * len(amts)
     g = 0
-    for a in amts + [goal2]:
-        g = gcd(g, int(a))
-    g = g or 1
-    if goal2 % g:
-        return None
-    T, units, target = goal2 // g, [a // g for a in amts], n2 / k
-    states = {(0, 0): (0.0, ())}
+    for a in amts:
+        g = gcd(g, a)
+    units = [a // g for a in amts]
+    target = n2 / len(amts)
+    states = {(0, 0): (0.0, ())}                 # (tickets, total units) -> (unevenness, counts)
     for u in units:
         nxt = {}
         for (cnt, tot), (cost, counts) in states.items():
             for c in range(0, n2 - cnt + 1):
-                t2 = tot + u * c
-                if t2 > T:
-                    break
-                key = (cnt + c, t2)
+                key = (cnt + c, tot + u * c)
                 cand = (cost + (c - target) ** 2, counts + (c,))
                 if key not in nxt or cand[0] < nxt[key][0]:
                     nxt[key] = cand
         states = nxt
-        if len(states) > 400000:
-            return None
-    best = states.get((n2, T))
-    return ([c + 1 for c in best[1]], best[0]) if best else None
-
-
-def suggest_counts(amounts, n, goal):
-    """Even spread: use every amount at least once. If impossible, drop as few amounts as
-    possible (smallest first when the average is high, largest first when it is low).
-    Returns (rows, dropped_amounts) or (None, None)."""
-    from itertools import combinations
-    amts = sorted({int(a) for a in amounts if a is not None and a >= 0})
-    if not amts or n <= 0:
+        if len(states) > 600000:
+            return None, None
+    finals = {tot: v for (cnt, tot), v in states.items() if cnt == n2}
+    if not finals:
         return None, None
-    avg = goal / n
-    for keep in range(len(amts), 0, -1):
-        found = []
-        for sub in combinations(amts, keep):
-            res = _even_counts(list(sub), n, goal)
-            if res:
-                dropped = [a for a in amts if a not in sub]
-                # most even counts first; then prefer dropping amounts far from the average
-                found.append((res[1], -sum(abs(a - avg) for a in dropped), sub, res[0], dropped))
-        if found:
-            _, _, sub, counts, dropped = min(found, key=lambda f: (f[0], f[1]))
-            cmap = dict(zip(sub, counts))
-            return [(a, cmap.get(a, 0)) for a in amts], dropped
-    return None, None
+    extra = goal - base * sum(amts)              # what the extra tickets must add
+    totals = sorted(finals)
+    above = [t for t in totals if t * g >= extra]
+    pick = above[0] if above else totals[-1]
+    counts = [c + base for c in finals[pick][1]]
+    return list(zip(amts, counts)), base * sum(amts) + pick * g
 
 
 def sort_tiers(tiers):
     """Merge rows with the same amount and sort small → large.
     A new row with no count yet stays at the bottom until its count is typed."""
-    merged, pending = {}, []
+    merged, keep, pending = {}, {}, []
     for t in tiers:
         if t["Count"] > 0:
             merged[t["Amount"]] = merged.get(t["Amount"], 0) + t["Count"]
+            keep[t["Amount"]] = keep.get(t["Amount"], False) or bool(t.get("Keep"))
         else:
-            pending.append(t)
-    rows = [{"Amount": a, "Count": c} for a, c in sorted(merged.items())]
+            pending.append({"Amount": t["Amount"], "Count": 0, "Keep": bool(t.get("Keep"))})
+    rows = [{"Amount": a, "Count": c, "Keep": keep[a]} for a, c in sorted(merged.items())]
     return rows + [t for t in pending if t["Amount"] not in merged]
 
 
@@ -437,7 +424,8 @@ with tab2:
     n_lot = len(lottery_names())
     st.markdown(f"**Goal: \\${S['goal']:,}** — give each of the **{n_lot} lottery players** one amount.")
 
-    tdf = pd.DataFrame(S["tiers"], columns=["Amount", "Count"])
+    tdf = pd.DataFrame(S["tiers"], columns=["Amount", "Count", "Keep"])
+    tdf["Keep"] = tdf["Keep"].fillna(False).astype(bool)
     tdf["Subtotal"] = tdf["Amount"].fillna(0) * tdf["Count"].fillna(0)
     ed = st.data_editor(tdf, num_rows="dynamic", disabled=["Subtotal"] if not locked else True,
                         key=f"tiers{S['ver']}", width="stretch", column_config={
@@ -445,10 +433,13 @@ with tab2:
                                                                     format="$%d"),
                             "Count": st.column_config.NumberColumn("Number of lottery players",
                                                                    min_value=0, step=1),
+                            "Keep": st.column_config.CheckboxColumn(
+                                "Keep", help="Tick to keep this row's number when you press Spread"),
                             "Subtotal": st.column_config.NumberColumn("Subtotal", format="$%d")})
-    tiers = sort_tiers([{"Amount": int(r["Amount"] or 0), "Count": int(r["Count"] or 0)}
-                        for r in ed[["Amount", "Count"]].fillna(0).to_dict("records")
-                        if int(r["Amount"] or 0) > 0])
+    tiers = sort_tiers([{"Amount": int(r["Amount"] or 0), "Count": int(r["Count"] or 0),
+                         "Keep": r.get("Keep") is True}
+                        for r in ed[["Amount", "Count", "Keep"]].to_dict("records")
+                        if r["Amount"] == r["Amount"] and r["Amount"] and int(r["Amount"]) > 0])
     if tiers != S["tiers"] and not locked:
         S["tiers"] = tiers
         bump()
@@ -475,18 +466,36 @@ with tab2:
         if not ok_total:
             notes.append("the tickets total is different from the goal")
         st.info(line + "  \nNote: " + "; ".join(notes) + ". The draw can still start.")
-    if not (ok_count and ok_total) and n_lot and not locked:
-        if st.button("Fix the numbers for me (even spread)"):
-            sol, dropped = suggest_counts([t["Amount"] for t in S["tiers"]], n_lot, S["goal"])
-            if sol:
-                S["tiers"] = [{"Amount": a, "Count": c} for a, c in sol]
-                if dropped:
-                    st.session_state.fixnote = ("Could not use every amount: "
-                                                + ", ".join(f"\\${a:,}" for a in dropped)
-                                                + f" set to 0 to reach \\${S['goal']:,} with {n_lot} players.")
+    if n_lot and not locked:
+        if st.button("Spread the tickets for me"):
+            kept = {t["Amount"]: t["Count"] for t in S["tiers"] if t.get("Keep")}
+            free = [t["Amount"] for t in S["tiers"] if not t.get("Keep")]
+            n_free = n_lot - sum(kept.values())
+            goal_free = S["goal"] - sum(a * c for a, c in kept.items())
+            if n_free < 0:
+                st.warning(f"The kept rows already use {sum(kept.values())} players — more than the "
+                           f"{n_lot} lottery players. Lower a kept number or untick Keep.")
+                sol = None
+            elif n_free == 0 or not free:
+                sol, tot = [], 0
+            else:
+                sol, tot = suggest_counts(free, n_free, goal_free)
+            if sol is not None and (sol or n_free == 0 or not free):
+                cnt = {**dict(sol), **kept}
+                S["tiers"] = [{"Amount": t["Amount"], "Count": cnt.get(t["Amount"], 0), "Keep": bool(t.get("Keep"))}
+                              for t in sorted(S["tiers"], key=lambda t: t["Amount"])]
+                tot = sum(t["Amount"] * t["Count"] for t in S["tiers"])
+                diff = tot - S["goal"]
+                if diff > 0:
+                    st.session_state.fixnote = (f"Exact goal not possible with your amounts — closest is "
+                                                f"\\${tot:,} (\\${diff:,} above the goal).")
+                elif diff < 0:
+                    st.session_state.fixnote = (f"Your amounts can reach at most \\${tot:,} with {n_lot} players "
+                                                f"(\\${-diff:,} below the goal). Lower the goal or add a larger amount.")
                 bump()
                 st.rerun()
-            st.warning("Not possible with these amounts. Add another amount row or change the goal.")
+            if n_free >= 0:
+                st.warning("Add at least one amount first.")
     if st.session_state.get("fixnote"):
         st.info(st.session_state.pop("fixnote"))
 
